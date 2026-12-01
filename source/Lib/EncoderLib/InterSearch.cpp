@@ -5148,6 +5148,7 @@ void InterSearch::xMotionEstimation(PredictionUnit &pu, PelUnitBuf &origBuf, Ref
   // sub-pel refinement for sub-pel resolution
   if ( pu.cu->imv == 0 || pu.cu->imv == IMV_HPEL )
   {
+    const Distortion intPelCostForAmvr = ruiCost;
     TPROF_SCOPE(ME_FRAC);
     if( m_pcEncCfg->getMCTSEncConstraint() )
     {
@@ -5167,6 +5168,15 @@ void InterSearch::xMotionEstimation(PredictionUnit &pu, PelUnitBuf &origBuf, Ref
 #else
     xPatternSearchFracDIF(pu, eRefPicList, refIdxPred, cStruct, rcMv, cMvHalf, cMvQter, ruiCost);
 #endif
+    if (pu.cu->imv == 0 && (eRefPicList == REF_PIC_LIST_0 || eRefPicList == REF_PIC_LIST_1))
+    {
+      double gain = 0.0;
+      if (intPelCostForAmvr > 0 && ruiCost < std::numeric_limits<Distortion>::max())
+      {
+        gain = static_cast<double>(static_cast<int64_t>(intPelCostForAmvr) - static_cast<int64_t>(ruiCost)) / static_cast<double>(intPelCostForAmvr);
+      }
+      m_lastSubpelRefineGain[eRefPicList] = gain;
+    }
     m_pcRdCost->setCostScale( 0 );
     rcMv <<= 2;
     rcMv  += ( cMvHalf <<= 1 );

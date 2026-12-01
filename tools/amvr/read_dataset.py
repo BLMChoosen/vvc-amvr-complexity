@@ -130,8 +130,23 @@ if __name__ == '__main__':
     if os.path.exists(filename):
         feats, labels = load_amvr_dataset(filename)
         print("Features shape:", feats.shape)
-        print("Labels value counts for IMV target (0: 1/4, 1: 1/2, 2: 1, 3: 4):")
+
+        nan_counts = feats.isna().sum()
+        inf_counts = np.isinf(feats.to_numpy()).sum(axis=0)
+        bad_cols = [col for col, n, inf in zip(feats.columns, nan_counts, inf_counts) if n > 0 or inf > 0]
+        if bad_cols:
+            print(f"[WARNING] Found NaN/Inf in features: {bad_cols}")
+        else:
+            print("[OK] Zero NaN/Inf values across all 50 features.")
+
+        key_cols = ["best_prelim_rd_cost", "rd_ratio_1_4_vs_merge", "subpel_refine_gain", "parent_cu_imv_mode"]
+        print("\nKey feature summary:")
+        print(feats[key_cols].describe().loc[["min", "mean", "max"]])
+
+        print("\nLabels value counts for IMV target (0: 1/4, 1: 1/2, 2: 1, 3: 4):")
         print(labels['target_best_imv'].value_counts())
+        print("Labels value counts for Affine AMVR target (0: 1/4, 1: 1/16, 2: 1):")
+        print(labels['target_best_affine_amvr'].value_counts())
         print("Labels value counts for Discrete Combination ID (0-7):")
         print(labels['target_imv_combination_id'].value_counts())
     else:

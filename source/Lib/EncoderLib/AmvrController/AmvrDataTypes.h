@@ -55,6 +55,15 @@ enum AmvrTargetAffine
   AMVR_TARGET_AFFINE_1_PEL    = 2
 };
 
+struct AmvrPrelimSnapshot
+{
+  double bestCost     = std::numeric_limits<double>::max();
+  bool   isSkip       = false;
+  bool   isAffine     = false;
+  bool   mmvdWon      = false;
+  bool   zeroResidual = false;
+};
+
 struct AmvrCuRecord
 {
   bool   has14PelInter = false;

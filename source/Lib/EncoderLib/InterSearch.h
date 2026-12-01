@@ -129,6 +129,7 @@ private:
   bool            m_affineModeSelected;
   bool            m_amvrPruneAffine1_16{ false };
   bool            m_amvrPruneAffine1Pel{ false };
+  double          m_lastSubpelRefineGain[2]{ 0.0, 0.0 };
   std::unordered_map< Position, std::unordered_map< Size, BlkRecord> > m_ctuRecord;
   AffineMVInfo       *m_affMVList;
 #if GDR_ENABLED
@@ -221,6 +222,8 @@ public:
   void resetCtuRecord               ()             { m_ctuRecord.clear(); }
   void setAffineModeSelected        ( bool flag) { m_affineModeSelected = flag; }
   void setAmvrPruneAffine           ( bool prune1_16, bool prune1Pel ) { m_amvrPruneAffine1_16 = prune1_16; m_amvrPruneAffine1Pel = prune1Pel; }
+  void resetLastSubpelRefineGain    () { m_lastSubpelRefineGain[0] = 0.0; m_lastSubpelRefineGain[1] = 0.0; }
+  double getLastSubpelRefineGain    ( RefPicList list ) const { return (list == REF_PIC_LIST_0 || list == REF_PIC_LIST_1) ? m_lastSubpelRefineGain[list] : 0.0; }
   void resetAffineMVList() { m_affMVListIdx = 0; m_affMVListSize = 0; }
 #if GDR_ENABLED
   void savePrevAffMVInfo(int idx, AffineMVInfo &tmpMVInfo, AffineMVInfoSolid &tmpMVInfoSolid, bool& isSaved)

@@ -25,12 +25,12 @@ public:
   static void extractFeatures(
     float outFeatures[AMVR_NUM_FEATURES],
     const CodingUnit& cu,
-    const CodingStructure& tempCS,
-    const CodingStructure& bestCS,
+    const CodingStructure& quarterPelCS,
+    const AmvrPrelimSnapshot& prelimSnapshot,
     const Partitioner& partitioner,
     EncCfg& encCfg,
     const AmvrMemoryTracker& memoryTracker,
-    double bestPrelimCost,
+    int parentCuImvMode,
     InterSearch* interSearch
   );
 

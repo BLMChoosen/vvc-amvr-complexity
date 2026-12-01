@@ -707,7 +707,6 @@ void EncCu::xCompressCU( CodingStructure*& tempCS, CodingStructure*& bestCS, Par
     m_bestBcwCost.fill(std::numeric_limits<double>::max());
     m_bestBcwIdx.fill(BCW_NUM);
   }
-  double bestPrelimCost = bestCS->cost;
   if (m_pcEncCfg->getAmvrNeuralMode() != 0)
   {
     m_currAmvrRecord.reset();
@@ -792,6 +791,7 @@ void EncCu::xCompressCU( CodingStructure*& tempCS, CodingStructure*& bestCS, Par
                                    && (bestIntPelCost > 1.25 * bestCS->cost);
         if (!skipAltHpelIF && !neuralPrune)
         {
+          CodingStructure* prevBestCS = bestCS;
           tempCS->bestCS = bestCS;
           xCheckRDCostInterAmvr(tempCS, bestCS, partitioner, currTestMode, bestIntPelCost);
           tempCS->bestCS = nullptr;
@@ -800,7 +800,8 @@ void EncCu::xCompressCU( CodingStructure*& tempCS, CodingStructure*& bestCS, Par
 
           if (m_pcEncCfg->getAmvrNeuralMode() != 0)
           {
-            xAmvrOnInterAmvrDone(tempCS, currTestMode);
+            CodingStructure* amvrCS = (bestCS != prevBestCS) ? bestCS : tempCS;
+            xAmvrOnInterAmvrDone(amvrCS, currTestMode);
           }
         }
         else
@@ -810,6 +811,25 @@ void EncCu::xCompressCU( CodingStructure*& tempCS, CodingStructure*& bestCS, Par
       }
       else
       {
+        AmvrPrelimSnapshot prelimSnapshot;
+        CodingStructure* prevBestCS = bestCS;
+        if (m_pcEncCfg->getAmvrNeuralMode() != 0)
+        {
+          prelimSnapshot.bestCost = bestCS->cost;
+          if (!bestCS->cus.empty() && bestCS->cus.front())
+          {
+            const CodingUnit* bestCU = bestCS->cus.front();
+            prelimSnapshot.isSkip       = bestCU->skip;
+            prelimSnapshot.isAffine     = bestCU->affine;
+            prelimSnapshot.mmvdWon      = bestCU->mmvdSkip;
+            prelimSnapshot.zeroResidual = (bestCU->rootCbf == 0);
+          }
+          if (m_pcInterSearch)
+          {
+            m_pcInterSearch->resetLastSubpelRefineGain();
+          }
+        }
+
         tempCS->bestCS = bestCS;
         xCheckRDCostInter( tempCS, bestCS, partitioner, currTestMode );
         tempCS->bestCS = nullptr;
@@ -818,7 +838,8 @@ void EncCu::xCompressCU( CodingStructure*& tempCS, CodingStructure*& bestCS, Par
 
         if (m_pcEncCfg->getAmvrNeuralMode() != 0)
         {
-          xAmvrOnQuarterPelDone(tempCS, bestCS, partitioner, bestPrelimCost);
+          CodingStructure* quarterPelCS = (bestCS != prevBestCS) ? bestCS : tempCS;
+          xAmvrOnQuarterPelDone(quarterPelCS, partitioner, prelimSnapshot);
         }
       }
       TPROF_END(MODE_INTER_ME);
@@ -1264,6 +1285,16 @@ void EncCu::xCheckModeSplit(CodingStructure *&tempCS, CodingStructure *&bestCS, 
   {
     m_pcInterSearch->savePrevUniMvInfo(tempCS->area.Y(), tmpUniMvInfo, isUniMvInfoSaved);
   }
+
+  struct ScopedParentImv
+  {
+    int& ref;
+    int  saved;
+    ScopedParentImv(int& r, int nextVal) : ref(r), saved(r) { ref = nextVal; }
+    ~ScopedParentImv() { ref = saved; }
+  };
+  const int nextParentImv = (bestCS && bestCS->cus.size() == 1 && bestCS->cus.front()) ? static_cast<int>(bestCS->cus.front()->imv) : m_currParentImvMode;
+  ScopedParentImv scopedParentImv(m_currParentImvMode, nextParentImv);
 
   do
   {
@@ -5044,21 +5075,21 @@ void MergeItemList::insertBackupItemsToList()
 // AMVR Neural Controller Hooks
 // ====================================================================================================================
 
-void EncCu::xAmvrOnQuarterPelDone(CodingStructure *&tempCS, CodingStructure *&bestCS, Partitioner &partitioner, double bestPrelimCost)
+void EncCu::xAmvrOnQuarterPelDone(CodingStructure *quarterPelCS, Partitioner &partitioner, const AmvrPrelimSnapshot &prelimSnapshot)
 {
-  if (!tempCS || tempCS->cost == MAX_DOUBLE || tempCS->cus.empty())
+  if (!quarterPelCS || quarterPelCS->cost == MAX_DOUBLE || quarterPelCS->cus.empty())
   {
     return;
   }
 
-  const CodingUnit &cu = *tempCS->cus.front();
+  const CodingUnit &cu = *quarterPelCS->cus.front();
   if (!cu.firstPU)
   {
     return;
   }
 
   m_currAmvrRecord.has14PelInter = true;
-  m_currAmvrRecord.cost14Pel   = tempCS->cost;
+  m_currAmvrRecord.cost14Pel   = quarterPelCS->cost;
   m_currAmvrRecord.cuArea      = cu.Y().width * cu.Y().height;
 
   if (m_amvrMemoryTracker)
@@ -5066,12 +5097,12 @@ void EncCu::xAmvrOnQuarterPelDone(CodingStructure *&tempCS, CodingStructure *&be
     AmvrFeatureExtractor::extractFeatures(
       m_currAmvrRecord.features,
       cu,
-      *tempCS,
-      *bestCS,
+      *quarterPelCS,
+      prelimSnapshot,
       partitioner,
       *m_pcEncCfg,
       *m_amvrMemoryTracker,
-      bestPrelimCost,
+      m_currParentImvMode,
       m_pcInterSearch
     );
   }
@@ -5102,9 +5133,9 @@ void EncCu::xAmvrOnQuarterPelDone(CodingStructure *&tempCS, CodingStructure *&be
   }
 }
 
-void EncCu::xAmvrOnInterAmvrDone(CodingStructure *&tempCS, const EncTestMode &encTestMode)
+void EncCu::xAmvrOnInterAmvrDone(CodingStructure *amvrCS, const EncTestMode &encTestMode)
 {
-  if (!tempCS || tempCS->cost == MAX_DOUBLE)
+  if (!amvrCS || amvrCS->cost == MAX_DOUBLE)
   {
     return;
   }
@@ -5112,15 +5143,15 @@ void EncCu::xAmvrOnInterAmvrDone(CodingStructure *&tempCS, const EncTestMode &en
   const auto amvrSearchMode = encTestMode.getAmvrSearchMode();
   if (amvrSearchMode == EncTestMode::AmvrSearchMode::HALF_PEL)
   {
-    m_currAmvrRecord.costHalfPel = tempCS->cost;
+    m_currAmvrRecord.costHalfPel = amvrCS->cost;
   }
   else if (amvrSearchMode == EncTestMode::AmvrSearchMode::FULL_PEL)
   {
-    m_currAmvrRecord.cost1Pel = tempCS->cost;
+    m_currAmvrRecord.cost1Pel = amvrCS->cost;
   }
   else if (amvrSearchMode == EncTestMode::AmvrSearchMode::FOUR_PEL || amvrSearchMode == EncTestMode::AmvrSearchMode::FOUR_PEL_FAST)
   {
-    m_currAmvrRecord.cost4Pel = tempCS->cost;
+    m_currAmvrRecord.cost4Pel = amvrCS->cost;
   }
 }
 

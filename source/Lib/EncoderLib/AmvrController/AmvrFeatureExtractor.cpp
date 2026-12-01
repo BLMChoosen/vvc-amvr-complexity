@@ -8,9 +8,11 @@
  */
 
 #include "AmvrFeatureExtractor.h"
+#include "InterSearch.h"
 #include "CommonLib/UnitTools.h"
 #include <cmath>
 #include <algorithm>
+#include <limits>
 
 float AmvrFeatureExtractor::calculateLumaVariance(const CPelBuf& origBuf)
 {
@@ -19,16 +21,16 @@ float AmvrFeatureExtractor::calculateLumaVariance(const CPelBuf& origBuf)
   const ptrdiff_t stride = origBuf.stride;
   const Pel* p = origBuf.buf;
 
-  double sum = 0.0;
-  double sumSq = 0.0;
+  int64_t sum = 0;
+  uint64_t sumSq = 0;
 
   for (int y = 0; y < h; ++y)
   {
     for (int x = 0; x < w; ++x)
     {
-      const Pel val = p[x];
+      const int32_t val = static_cast<int32_t>(p[x]);
       sum += val;
-      sumSq += static_cast<double>(val) * val;
+      sumSq += static_cast<uint64_t>(static_cast<int64_t>(val) * val);
     }
     p += stride;
   }
@@ -38,20 +40,20 @@ float AmvrFeatureExtractor::calculateLumaVariance(const CPelBuf& origBuf)
   {
     return 0.0f;
   }
-  const double mean = sum / n;
-  const double var = (sumSq / n) - (mean * mean);
+  const double mean = static_cast<double>(sum) / n;
+  const double var = (static_cast<double>(sumSq) / n) - (mean * mean);
   return static_cast<float>(std::max(0.0, var));
 }
 
 void AmvrFeatureExtractor::extractFeatures(
   float outFeatures[AMVR_NUM_FEATURES],
   const CodingUnit& cu,
-  const CodingStructure& tempCS,
-  const CodingStructure& bestCS,
+  const CodingStructure& quarterPelCS,
+  const AmvrPrelimSnapshot& prelimSnapshot,
   const Partitioner& partitioner,
   EncCfg& encCfg,
   const AmvrMemoryTracker& memoryTracker,
-  double bestPrelimCost,
+  int parentCuImvMode,
   InterSearch* interSearch
 )
 {
@@ -60,7 +62,7 @@ void AmvrFeatureExtractor::extractFeatures(
     outFeatures[i] = 0.0f;
   }
 
-  const Slice& slice = *tempCS.slice;
+  const Slice& slice = *quarterPelCS.slice;
   const PredictionUnit* pu = cu.firstPU;
   const int cuWidth = cu.Y().width;
   const int cuHeight = cu.Y().height;
@@ -137,29 +139,20 @@ void AmvrFeatureExtractor::extractFeatures(
   outFeatures[12] = static_cast<float>(cu.qtDepth);                                     // #13: qt_depth
   outFeatures[13] = static_cast<float>(cu.mtDepth);                                     // #14: mtt_depth
   outFeatures[14] = static_cast<float>(cu.qp);                                          // #15: cu_effective_qp
-  outFeatures[15] = calculateLumaVariance(tempCS.picture->getOrigBuf(cu.Y()));          // #16: luma_pixel_variance
+  outFeatures[15] = calculateLumaVariance(quarterPelCS.picture->getOrigBuf(cu.Y()));          // #16: luma_pixel_variance
 
   // =========================================================================
   // Categoria C: Modos Preliminares Já Avaliados na CU (Features #17 a #22, idx 16..21)
   // =========================================================================
-  outFeatures[16] = static_cast<float>(bestPrelimCost / std::max(1, cuArea));           // #17: best_prelim_rd_cost
+  const bool hasValidPrelim = (prelimSnapshot.bestCost < (std::numeric_limits<double>::max() * 0.5));
+  outFeatures[16] = hasValidPrelim
+                      ? static_cast<float>(prelimSnapshot.bestCost / std::max(1, cuArea))
+                      : static_cast<float>(quarterPelCS.cost / std::max(1, cuArea));          // #17: best_prelim_rd_cost
 
-  bool prelimIsSkip = false;
-  bool prelimIsAffine = false;
-  bool prelimMmvdWon = false;
-  bool prelimZeroResidual = false;
-  if (!bestCS.cus.empty() && bestCS.cus.front())
-  {
-    const CodingUnit* bestCU = bestCS.cus.front();
-    prelimIsSkip = bestCU->skip;
-    prelimIsAffine = bestCU->affine;
-    prelimMmvdWon = bestCU->mmvdSkip;
-    prelimZeroResidual = (bestCU->rootCbf == 0);
-  }
-  outFeatures[17] = prelimIsSkip ? 1.0f : 0.0f;                                         // #18: prelim_best_is_skip
-  outFeatures[18] = prelimIsAffine ? 1.0f : 0.0f;                                       // #19: prelim_best_is_affine
-  outFeatures[19] = prelimMmvdWon ? 1.0f : 0.0f;                                        // #20: prelim_mmvd_won
-  outFeatures[20] = prelimZeroResidual ? 1.0f : 0.0f;                                   // #21: prelim_zero_residual
+  outFeatures[17] = prelimSnapshot.isSkip ? 1.0f : 0.0f;                                      // #18: prelim_best_is_skip
+  outFeatures[18] = prelimSnapshot.isAffine ? 1.0f : 0.0f;                                    // #19: prelim_best_is_affine
+  outFeatures[19] = prelimSnapshot.mmvdWon ? 1.0f : 0.0f;                                     // #20: prelim_mmvd_won
+  outFeatures[20] = prelimSnapshot.zeroResidual ? 1.0f : 0.0f;                                // #21: prelim_zero_residual
 
   // #22: merge_cand_mv_spread
   float mergeSpread = 0.0f;
@@ -179,18 +172,21 @@ void AmvrFeatureExtractor::extractFeatures(
   // =========================================================================
   // Categoria D: Busca Base (1/4-pel) e MVP (Features #23 a #34, idx 22..33)
   // =========================================================================
-  outFeatures[22] = static_cast<float>(tempCS.cost);                                    // #23: quarter_pel_rd_cost
-  outFeatures[23] = static_cast<float>(tempCS.dist / std::max(1, cuArea));             // #24: quarter_pel_distortion
-  outFeatures[24] = static_cast<float>(tempCS.fracBits >> SCALE_BITS);                 // #25: quarter_pel_total_bits
+  outFeatures[22] = static_cast<float>(quarterPelCS.cost);                                    // #23: quarter_pel_rd_cost
+  outFeatures[23] = static_cast<float>(quarterPelCS.dist / std::max(1, cuArea));              // #24: quarter_pel_distortion
+  outFeatures[24] = static_cast<float>(quarterPelCS.fracBits >> SCALE_BITS);                  // #25: quarter_pel_total_bits
 
   // #26: mvd_bits_share
   uint32_t mvdBitsEst = 0;
   if (pu)
   {
-    int mvdX0 = std::abs(pu->mvd[0].hor);
-    int mvdY0 = std::abs(pu->mvd[0].ver);
-    mvdBitsEst += (mvdX0 > 0 ? (2 * floorLog2(mvdX0) + 1) : 1);
-    mvdBitsEst += (mvdY0 > 0 ? (2 * floorLog2(mvdY0) + 1) : 1);
+    if (pu->interDir & 1)
+    {
+      int mvdX0 = std::abs(pu->mvd[0].hor);
+      int mvdY0 = std::abs(pu->mvd[0].ver);
+      mvdBitsEst += (mvdX0 > 0 ? (2 * floorLog2(mvdX0) + 1) : 1);
+      mvdBitsEst += (mvdY0 > 0 ? (2 * floorLog2(mvdY0) + 1) : 1);
+    }
     if (pu->interDir & 2)
     {
       int mvdX1 = std::abs(pu->mvd[1].hor);
@@ -199,45 +195,65 @@ void AmvrFeatureExtractor::extractFeatures(
       mvdBitsEst += (mvdY1 > 0 ? (2 * floorLog2(mvdY1) + 1) : 1);
     }
   }
-  const float totalBits = std::max(1.0f, static_cast<float>(tempCS.fracBits >> SCALE_BITS));
+  const float totalBits = std::max(1.0f, static_cast<float>(quarterPelCS.fracBits >> SCALE_BITS));
   outFeatures[25] = static_cast<float>(mvdBitsEst) / totalBits;
 
   // #27: rd_ratio_1_4_vs_merge
-  outFeatures[26] = static_cast<float>(tempCS.cost / std::max(1.0, bestPrelimCost));
+  outFeatures[26] = hasValidPrelim
+                      ? static_cast<float>(quarterPelCS.cost / std::max(1.0, prelimSnapshot.bestCost))
+                      : 1.0f;
 
   // #28: inter_pred_dir
   outFeatures[27] = pu ? static_cast<float>(pu->interDir) : 1.0f;
 
   // #29, #30: mv magnitudes
-  outFeatures[28] = pu ? static_cast<float>(std::abs(pu->mv[0].hor) + std::abs(pu->mv[0].ver)) : 0.0f;
+  outFeatures[28] = (pu && (pu->interDir & 1)) ? static_cast<float>(std::abs(pu->mv[0].hor) + std::abs(pu->mv[0].ver)) : 0.0f;
   outFeatures[29] = (pu && (pu->interDir & 2)) ? static_cast<float>(std::abs(pu->mv[1].hor) + std::abs(pu->mv[1].ver)) : 0.0f;
 
   // #31, #32: mvd magnitudes
-  outFeatures[30] = pu ? static_cast<float>(std::abs(pu->mvd[0].hor) + std::abs(pu->mvd[0].ver)) : 0.0f;
+  outFeatures[30] = (pu && (pu->interDir & 1)) ? static_cast<float>(std::abs(pu->mvd[0].hor) + std::abs(pu->mvd[0].ver)) : 0.0f;
   outFeatures[31] = (pu && (pu->interDir & 2)) ? static_cast<float>(std::abs(pu->mvd[1].hor) + std::abs(pu->mvd[1].ver)) : 0.0f;
 
   // #33: amvp_cand_diff
   float amvpDiff = 0.0f;
   if (pu)
   {
-    AMVPInfo amvpInfo;
-    PU::fillMvpCand(const_cast<PredictionUnit&>(*pu), REF_PIC_LIST_0, pu->refIdx[0], amvpInfo);
-    if (amvpInfo.numCand >= 2)
+    const RefPicList activeList = (pu->interDir & 1) ? REF_PIC_LIST_0 : REF_PIC_LIST_1;
+    const int activeRefIdx = pu->refIdx[activeList];
+    if (activeRefIdx >= 0)
     {
-      amvpDiff = static_cast<float>(std::abs(amvpInfo.mvCand[0].hor - amvpInfo.mvCand[1].hor) + std::abs(amvpInfo.mvCand[0].ver - amvpInfo.mvCand[1].ver));
+      AMVPInfo amvpInfo;
+      PU::fillMvpCand(const_cast<PredictionUnit&>(*pu), activeList, activeRefIdx, amvpInfo);
+      if (amvpInfo.numCand >= 2)
+      {
+        amvpDiff = static_cast<float>(std::abs(amvpInfo.mvCand[0].hor - amvpInfo.mvCand[1].hor) + std::abs(amvpInfo.mvCand[0].ver - amvpInfo.mvCand[1].ver));
+      }
     }
   }
   outFeatures[32] = amvpDiff;
 
   // #34: subpel_refine_gain
-  float subpelFrac = 0.0f;
-  if (pu)
+  float subpelGain = 0.0f;
+  if (interSearch && pu)
   {
-    int fracX = std::abs(pu->mv[0].hor) & 3;
-    int fracY = std::abs(pu->mv[0].ver) & 3;
-    subpelFrac = static_cast<float>(fracX + fracY) / 6.0f;
+    double gainSum = 0.0;
+    int gainCnt = 0;
+    if (pu->interDir & 1)
+    {
+      gainSum += interSearch->getLastSubpelRefineGain(REF_PIC_LIST_0);
+      gainCnt++;
+    }
+    if (pu->interDir & 2)
+    {
+      gainSum += interSearch->getLastSubpelRefineGain(REF_PIC_LIST_1);
+      gainCnt++;
+    }
+    if (gainCnt > 0)
+    {
+      subpelGain = static_cast<float>(gainSum / static_cast<double>(gainCnt));
+    }
   }
-  outFeatures[33] = subpelFrac;
+  outFeatures[33] = subpelGain;
 
   // =========================================================================
   // Categoria E: Contexto Espacial (Vizinhos/Pai) (Features #35 a #42, idx 34..41)
@@ -320,7 +336,7 @@ void AmvrFeatureExtractor::extractFeatures(
   outFeatures[40] = mvGrad;
 
   // #42: parent_cu_imv_mode
-  outFeatures[41] = 0.0f; // Default if root or unknown
+  outFeatures[41] = static_cast<float>(parentCuImvMode);
 
   // =========================================================================
   // Categoria F: Memória Contextual Online via EWMA (Features #43 a #50, idx 42..49)

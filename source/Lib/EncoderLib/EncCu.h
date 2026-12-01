@@ -307,9 +307,10 @@ private:
   float                 m_currHead2Probs[2] = { 0.0f };
   bool                  m_currAmvrPruneImv[4] = { false };
   bool                  m_currAmvrPruneAffine[3] = { false };
+  int                   m_currParentImvMode{ 0 };
 
-  void xAmvrOnQuarterPelDone(CodingStructure *&tempCS, CodingStructure *&bestCS, Partitioner &partitioner, double bestPrelimCost);
-  void xAmvrOnInterAmvrDone(CodingStructure *&tempCS, const EncTestMode &encTestMode);
+  void xAmvrOnQuarterPelDone(CodingStructure *quarterPelCS, Partitioner &partitioner, const AmvrPrelimSnapshot &prelimSnapshot);
+  void xAmvrOnInterAmvrDone(CodingStructure *amvrCS, const EncTestMode &encTestMode);
   void xAmvrOnCuFinished(CodingStructure *&tempCS, CodingStructure *&bestCS, Partitioner &partitioner);
 
   GeoComboCostList m_comboList;
